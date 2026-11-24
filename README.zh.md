@@ -6,6 +6,7 @@
 
 <p align="center">
   <a href="https://mcprush.com/madgodinc/mgi-mind-mcp"><img width="380" height="200" src="https://mcprush.com/badge/mgi-mind-mcp/card.svg" alt="MGI-Mind MCP server" loading="lazy" /></a>
+  <a href="https://glama.ai/mcp/servers/madgodinc/mgi-mind"><img src="https://glama.ai/mcp/servers/madgodinc/mgi-mind/badges/score.svg" alt="madgodinc/mgi-mind MCP server" loading="lazy" /></a>
 </p>
 
 面向 AI 助手的本地长期记忆。一个 Rust 程序，本地 Qdrant 向量数据库，本地
