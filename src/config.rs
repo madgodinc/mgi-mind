@@ -100,6 +100,21 @@ pub struct MindConfig {
     /// the gate. Pre-v2.0 configs lack the field and take the default.
     #[serde(default = "default_write_quota_per_min")]
     pub write_quota_per_min: u32,
+    /// Shared-compute plan (2026-10-18): which embedder/reranker backend this
+    /// install uses. `"local"` (the only backend this version implements) is
+    /// the current default-engine-of-size-1 behaviour (embedder.rs/
+    /// reranker.rs over `infer::EmbedEngine`/`RerankEngine`), unchanged for
+    /// every existing install. Reserved for a future `"remote:<url>"` value
+    /// that points this mgimind at a shared `serve-compute` instance (the
+    /// plan's "optional later opt-in" for Mad's own brain / aurora-mind /
+    /// creepi-brain) — not implemented by this field yet, so a non-"local"
+    /// value has no effect today.
+    #[serde(default = "default_embed_backend")]
+    pub embed_backend: String,
+}
+
+fn default_embed_backend() -> String {
+    "local".to_string()
 }
 
 fn default_write_quota_per_min() -> u32 {
@@ -139,6 +154,7 @@ impl Default for MindConfig {
             doubt_drift_threshold: None,
             install_mode: crate::install_mode::InstallMode::default(),
             write_quota_per_min: default_write_quota_per_min(),
+            embed_backend: default_embed_backend(),
         }
     }
 }
@@ -301,6 +317,16 @@ mod tests {
         let json = r#"{"version":"0.1.0","data_dir":"/tmp/x","model_name":"all-MiniLM-L6-v2","qdrant_port":6334}"#;
         let cfg: MindConfig = serde_json::from_str(json).unwrap();
         assert_eq!(cfg.install_mode, InstallMode::ChatOnly);
+    }
+
+    #[test]
+    fn embed_backend_defaults_to_local_for_old_and_new_configs() {
+        assert_eq!(MindConfig::default().embed_backend, "local");
+        // Pre-2.8 config with no embed_backend field must still default to
+        // "local" — a missing field must never read as a remote backend.
+        let json = r#"{"version":"0.1.0","data_dir":"/tmp/x","model_name":"all-MiniLM-L6-v2","qdrant_port":6334}"#;
+        let cfg: MindConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.embed_backend, "local");
     }
 
     #[test]

@@ -7,6 +7,7 @@ mod bench_procedural;
 mod bench_stale;
 mod calibration;
 mod cli;
+mod compute;
 mod confidence;
 mod config;
 mod consolidate;
@@ -17,6 +18,7 @@ mod error;
 #[cfg(feature = "extractor")]
 mod extractor;
 mod http_api;
+mod infer;
 mod ingest;
 mod install_detect;
 mod install_mode;

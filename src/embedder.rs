@@ -1,73 +1,16 @@
 use anyhow::{Context, Result};
-use once_cell::sync::OnceCell;
-use ort::session::Session;
-use ort::value::Value;
 use std::path::Path;
-use std::sync::Mutex;
 
 use crate::config::MindConfig;
 use crate::integrity;
 
-static SESSION: OnceCell<Mutex<Session>> = OnceCell::new();
-// Tokenizer loaded once and reused, instead of re-read from disk on every embed (audit #17).
-static TOKENIZER: OnceCell<tokenizers::Tokenizer> = OnceCell::new();
-
-/// Max sequence length (MiniLM and XLM-R/e5 both cap at 512 positions). Longer
-/// inputs overflow the position-embedding table → ONNX "invalid expand shape".
-const MAX_SEQ_LEN: usize = 512;
-
-fn get_model_path(config: &MindConfig) -> std::path::PathBuf {
-    crate::config::models_dir()
-        .join(&config.model_name)
-        .join("model.onnx")
-}
-
-/// Load the ONNX session once and reuse it. `get_or_try_init` ensures it is built
-/// exactly once even under concurrent first calls (no double-build race).
-fn session(config: &MindConfig) -> Result<&'static Mutex<Session>> {
-    SESSION.get_or_try_init(|| {
-        let model_path = get_model_path(config);
-        if !model_path.exists() {
-            anyhow::bail!(
-                "Model not found at {}. Run `mgimind doctor --fix` to download it.",
-                model_path.display()
-            );
-        }
-        require_ort()?;
-        let mut builder = Session::builder()
-            .map_err(|e| anyhow::anyhow!("Failed to create session builder: {e}"))?
-            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
-            .map_err(|e| anyhow::anyhow!("Failed to set optimization level: {e}"))?;
-
-        // Opt-in CUDA via env var. CPU stays the default so the standard release
-        // (built without the `cuda` feature) behaves exactly as before. The
-        // execution-provider call is only compiled in when the `cuda` cargo
-        // feature is enabled (see Cargo.toml + Dockerfile).
-        #[cfg(feature = "cuda")]
-        if std::env::var("MGIMIND_USE_CUDA").ok().as_deref() == Some("1") {
-            use ort::execution_providers::CUDAExecutionProvider;
-            builder = builder
-                .with_execution_providers([CUDAExecutionProvider::default().build()])
-                .map_err(|e| anyhow::anyhow!("Failed to register CUDA EP (embedder): {e}"))?;
-            eprintln!("[mgimind] embedder: CUDA execution provider registered");
-        }
-
-        let session = builder
-            .commit_from_file(&model_path)
-            .map_err(|e| anyhow::anyhow!("Failed to load ONNX model: {e}"))?;
-        Ok(Mutex::new(session))
-    })
-}
-
-fn get_tokenizer(config: &MindConfig) -> Result<&'static tokenizers::Tokenizer> {
-    TOKENIZER.get_or_try_init(|| {
-        let tokenizer_path = crate::config::models_dir()
-            .join(&config.model_name)
-            .join("tokenizer.json");
-        tokenizers::Tokenizer::from_file(&tokenizer_path)
-            .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {e}"))
-    })
-}
+// NOTE on the CUDA execution provider: the pre-2.8 single-session `session()`
+// registered `CUDAExecutionProvider` here when built with the `cuda` feature
+// and `MGIMIND_USE_CUDA=1`. `infer::pool::SessionPool` (the engine behind the
+// default size-1 wrapper below) does not yet carry that opt-in — GPU serving
+// is step 5 of the shared-compute plan ("GPU later only"), unchanged by this
+// refactor's scope. CPU behaviour (the default for every current build) is
+// identical to before.
 
 /// Embed a search query - applies the model's query prefix (e5 needs "query: ";
 /// MiniLM uses none). Audit #21.
@@ -108,212 +51,36 @@ async fn embed_prefixed(config: &MindConfig, prefix: &str, text: &str) -> Result
     }
 }
 
+/// Embed one already-prefixed text. Thin wrapper over the default size-1
+/// `infer::EmbedEngine` (step 2.8 of the shared-compute refactor): behaviour
+/// is unchanged (one session, ONNX Runtime's own default threads), but the
+/// blocking ONNX call now runs on `spawn_blocking` instead of inline in this
+/// async fn, so a slow embed no longer stalls a tokio worker thread.
 pub async fn embed(config: &MindConfig, text: &str) -> Result<Vec<f32>> {
-    let session_lock = session(config)?;
-    let mut session = session_lock
-        .lock()
-        .map_err(|e| anyhow::anyhow!("Session lock poisoned: {e}"))?;
-
-    let tokenizer = get_tokenizer(config)?;
-
-    let encoding = tokenizer
-        .encode(text, true)
-        .map_err(|e| anyhow::anyhow!("Tokenization failed: {e}"))?;
-
-    // Cap to the model's max sequence length (512 for MiniLM/XLM-R). Longer inputs
-    // overflow the position-embedding table → ONNX "invalid expand shape" crash.
-    let mut input_ids: Vec<i64> = encoding.get_ids().iter().map(|&id| id as i64).collect();
-    let mut attention_mask: Vec<i64> = encoding
-        .get_attention_mask()
-        .iter()
-        .map(|&m| m as i64)
-        .collect();
-    if input_ids.len() > MAX_SEQ_LEN {
-        input_ids.truncate(MAX_SEQ_LEN);
-        attention_mask.truncate(MAX_SEQ_LEN);
-    }
-
-    let seq_len = input_ids.len();
-
-    let ids_value = Value::from_array(([1usize, seq_len], input_ids))
-        .map_err(|e| anyhow::anyhow!("Failed to create input_ids tensor: {e}"))?;
-    let mask_value = Value::from_array(([1usize, seq_len], attention_mask.clone()))
-        .map_err(|e| anyhow::anyhow!("Failed to create attention_mask tensor: {e}"))?;
-
-    use ort::session::SessionInputValue;
-    let mut inputs: Vec<(std::borrow::Cow<'_, str>, SessionInputValue<'_>)> = vec![
-        (std::borrow::Cow::from("input_ids"), ids_value.into()),
-        (std::borrow::Cow::from("attention_mask"), mask_value.into()),
-    ];
-    // BERT-family models (MiniLM) take token_type_ids; XLM-R models (bge-m3) do
-    // not - passing it to a model that doesn't expect it is a hard error (#21).
-    if config.uses_token_type_ids {
-        let token_type_ids: Vec<i64> = encoding
-            .get_type_ids()
-            .iter()
-            .take(seq_len)
-            .map(|&t| t as i64)
-            .collect();
-        let type_value = Value::from_array(([1usize, seq_len], token_type_ids))
-            .map_err(|e| anyhow::anyhow!("Failed to create token_type_ids tensor: {e}"))?;
-        inputs.push((std::borrow::Cow::from("token_type_ids"), type_value.into()));
-    }
-
-    let outputs = session
-        .run(inputs)
-        .map_err(|e| anyhow::anyhow!("Inference failed: {e}"))?;
-
-    let (shape, data) = outputs[0]
-        .try_extract_tensor::<f32>()
-        .map_err(|e| anyhow::anyhow!("Failed to extract output tensor: {e}"))?;
-
-    // Use the model's actual hidden size; fall back to the configured dim (audit #11).
-    let hidden_size = if shape.len() == 3 {
-        shape[2] as usize
-    } else {
-        config.vector_size as usize
-    };
-
-    // Pool token embeddings → one vector. MiniLM uses attention-masked mean
-    // pooling; XLM-R models (bge-m3) use the [CLS]/first-token representation (#21).
-    let mut pooled = if config.pooling == "cls" {
-        cls_pool(data, hidden_size)
-    } else {
-        mean_pool(data, &attention_mask, seq_len, hidden_size)
-    };
-    l2_normalize(&mut pooled);
-
-    Ok(pooled)
+    let config = config.clone();
+    let text = text.to_string();
+    tokio::task::spawn_blocking(move || {
+        let engine = crate::infer::default_embed_engine(&config)?;
+        let mut out = engine.embed_batch(std::slice::from_ref(&text))?;
+        out.pop()
+            .ok_or_else(|| anyhow::anyhow!("embed produced no vector"))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("embed task panicked: {e}"))?
 }
 
 /// Embed a batch of already-prefixed texts in a single padded ONNX pass (audit
-/// #2). Right-pads every sequence to the batch max (capped at `MAX_SEQ_LEN`),
-/// runs one `[N, max_len]` inference, then pools each row with its own mask -
-/// identical math to the single-text `embed`, just N at a time.
+/// #2). Thin wrapper over `infer::EmbedEngine::embed_batch` — identical math
+/// to before, run through `spawn_blocking`.
 async fn embed_batch(config: &MindConfig, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-    let session_lock = session(config)?;
-    let tokenizer = get_tokenizer(config)?;
-
-    let mut encodings = Vec::with_capacity(texts.len());
-    for t in texts {
-        let enc = tokenizer
-            .encode(t.as_str(), true)
-            .map_err(|e| anyhow::anyhow!("Tokenization failed: {e}"))?;
-        encodings.push(enc);
-    }
-
-    let n = encodings.len();
-    // Cap to the model's max sequence length, exactly like the single path.
-    let max_len = encodings
-        .iter()
-        .map(|e| e.get_ids().len())
-        .max()
-        .unwrap_or(1)
-        .clamp(1, MAX_SEQ_LEN);
-
-    // Right-pad every sequence (pad id 0, mask 0) into rectangular [n, max_len]
-    // buffers. Padded tokens carry mask 0, so masked mean pooling ignores them.
-    let mut ids = vec![0i64; n * max_len];
-    let mut mask = vec![0i64; n * max_len];
-    let mut types = vec![0i64; n * max_len];
-    for (i, enc) in encodings.iter().enumerate() {
-        let eids = enc.get_ids();
-        let emask = enc.get_attention_mask();
-        let etypes = enc.get_type_ids();
-        let len = eids.len().min(max_len);
-        for j in 0..len {
-            ids[i * max_len + j] = eids[j] as i64;
-            mask[i * max_len + j] = emask[j] as i64;
-            types[i * max_len + j] = etypes[j] as i64;
-        }
-    }
-
-    let mut session = session_lock
-        .lock()
-        .map_err(|e| anyhow::anyhow!("Session lock poisoned: {e}"))?;
-
-    let ids_value = Value::from_array(([n, max_len], ids))
-        .map_err(|e| anyhow::anyhow!("Failed to create input_ids tensor: {e}"))?;
-    let mask_value = Value::from_array(([n, max_len], mask.clone()))
-        .map_err(|e| anyhow::anyhow!("Failed to create attention_mask tensor: {e}"))?;
-
-    use ort::session::SessionInputValue;
-    let mut inputs: Vec<(std::borrow::Cow<'_, str>, SessionInputValue<'_>)> = vec![
-        (std::borrow::Cow::from("input_ids"), ids_value.into()),
-        (std::borrow::Cow::from("attention_mask"), mask_value.into()),
-    ];
-    if config.uses_token_type_ids {
-        let type_value = Value::from_array(([n, max_len], types))
-            .map_err(|e| anyhow::anyhow!("Failed to create token_type_ids tensor: {e}"))?;
-        inputs.push((std::borrow::Cow::from("token_type_ids"), type_value.into()));
-    }
-
-    let outputs = session
-        .run(inputs)
-        .map_err(|e| anyhow::anyhow!("Inference failed: {e}"))?;
-
-    let (shape, data) = outputs[0]
-        .try_extract_tensor::<f32>()
-        .map_err(|e| anyhow::anyhow!("Failed to extract output tensor: {e}"))?;
-
-    let hidden = if shape.len() == 3 {
-        shape[2] as usize
-    } else {
-        config.vector_size as usize
-    };
-
-    // Pool each row independently using that row's slice of the [n, max_len,
-    // hidden] output and its own attention mask.
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let row = &data[i * max_len * hidden..(i + 1) * max_len * hidden];
-        let row_mask = &mask[i * max_len..(i + 1) * max_len];
-        let mut pooled = if config.pooling == "cls" {
-            cls_pool(row, hidden)
-        } else {
-            mean_pool(row, row_mask, max_len, hidden)
-        };
-        l2_normalize(&mut pooled);
-        out.push(pooled);
-    }
-
-    Ok(out)
-}
-
-/// Attention-masked mean pooling over the token dimension of a `[1, seq_len,
-/// hidden]` last-hidden-state buffer (flattened row-major in `data`).
-fn mean_pool(data: &[f32], attention_mask: &[i64], seq_len: usize, hidden: usize) -> Vec<f32> {
-    let mut pooled = vec![0.0f32; hidden];
-    let mut total_weight = 0.0f32;
-    for (token_idx, &m) in attention_mask.iter().enumerate().take(seq_len) {
-        let mask = m as f32;
-        total_weight += mask;
-        let offset = token_idx * hidden;
-        for (dim, p) in pooled.iter_mut().enumerate() {
-            *p += data[offset + dim] * mask;
-        }
-    }
-    if total_weight > 0.0 {
-        for v in &mut pooled {
-            *v /= total_weight;
-        }
-    }
-    pooled
-}
-
-/// [CLS]/first-token pooling: the first token's hidden vector.
-fn cls_pool(data: &[f32], hidden: usize) -> Vec<f32> {
-    data[..hidden.min(data.len())].to_vec()
-}
-
-/// In-place L2 normalization (cosine-ready vectors).
-fn l2_normalize(v: &mut [f32]) {
-    let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm > 0.0 {
-        for x in v {
-            *x /= norm;
-        }
-    }
+    let config = config.clone();
+    let texts = texts.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let engine = crate::infer::default_embed_engine(&config)?;
+        engine.embed_batch(&texts)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("embed task panicked: {e}"))?
 }
 
 pub fn is_model_downloaded(config: &MindConfig) -> bool {
@@ -735,30 +502,8 @@ pub async fn download_ort_runtime() -> Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn mean_pool_averages_masked_tokens() {
-        // 2 tokens, hidden=2; second token masked out → result == first token.
-        let data = [1.0, 2.0, 9.0, 9.0];
-        let mask = [1i64, 0];
-        assert_eq!(mean_pool(&data, &mask, 2, 2), vec![1.0, 2.0]);
-        // both tokens active → component-wise average.
-        assert_eq!(mean_pool(&data, &[1, 1], 2, 2), vec![5.0, 5.5]);
-    }
-
-    #[test]
-    fn cls_pool_takes_first_token() {
-        let data = [1.0, 2.0, 3.0, 4.0];
-        assert_eq!(cls_pool(&data, 2), vec![1.0, 2.0]);
-    }
-
-    #[test]
-    fn l2_normalize_unit_length() {
-        let mut v = vec![3.0f32, 4.0];
-        l2_normalize(&mut v);
-        let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        assert!((norm - 1.0).abs() < 1e-6);
-        assert!((v[0] - 0.6).abs() < 1e-6 && (v[1] - 0.8).abs() < 1e-6);
-    }
+    // mean_pool/cls_pool/l2_normalize moved to infer::mod (shared by embed and
+    // rerank engines); their unit tests now live there.
 
     #[test]
     fn e5_cpu_variant_picks_int8_path_and_pin() {

@@ -520,6 +520,26 @@ pub enum Commands {
         #[arg(long = "agent-token", value_name = "NAME:TOKEN")]
         agent_tokens: Vec<String>,
     },
+    /// Serve the shared brain-compute service (shared-compute plan,
+    /// 2026-10-18): a stateless embed/rerank HTTP server with no storage and
+    /// no qdrant — text in, vectors/scores out. Meant to run behind
+    /// mgi-gateway, never reachable directly by an end user. Uses the SAME
+    /// `model_name`/`rerank_model` from config.json as the rest of mgimind,
+    /// but through its own session pools (`infer::EmbedEngine`/`RerankEngine`),
+    /// not the single-session default the MCP/HTTP tool surfaces use.
+    ServeCompute {
+        /// Interface to bind. Defaults to loopback — the systemd unit binds
+        /// 127.0.0.1:8817 and relies on mgi-gateway being the only caller.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Port to bind. Defaults to the plan's fixed port, 8817.
+        #[arg(long, default_value_t = 8817)]
+        port: u16,
+        /// Path to a file holding the shared secret callers present as
+        /// `X-Compute-Key`. Required — this service has no other auth.
+        #[arg(long = "key-file", value_name = "PATH")]
+        key_file: std::path::PathBuf,
+    },
     /// Auto-extract & ingest memory candidates (phase Д2). Routes filtered
     /// candidates through the v0.11 relevance gate: clearly low-signal
     /// items are sent to the quarantine layer (still retrievable for
@@ -1267,6 +1287,19 @@ pub async fn run(cli: Cli) -> Result<()> {
             // agents garbage neighbours.
             crate::storage::assert_embedding_space(&config).await?;
             crate::http_api::run(config, &host, port, agent_tokens).await
+        }
+        Commands::ServeCompute {
+            host,
+            port,
+            key_file,
+        } => {
+            // Deliberately NOT ensure_qdrant_running / assert_embedding_space:
+            // serve-compute is stateless (no storage, no qdrant) by design —
+            // see src/compute.rs. Only model_name/rerank_model/*_prefix from
+            // config.json are read.
+            let config = crate::config::MindConfig::load()
+                .context("Failed to load config: run `mgimind init` first")?;
+            crate::compute::run(config, &host, port, key_file).await
         }
         Commands::Ingest {
             library,
